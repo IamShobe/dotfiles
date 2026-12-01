@@ -17,6 +17,8 @@ DIM = "\033[2m"
 BOLD = "\033[1m"
 RESET = "\033[0m"
 
+TRANSCRIPT_TAIL_BYTES = 1024 * 1024
+
 
 def pct_color(pct):
     if pct is None:
@@ -53,43 +55,48 @@ def fmt_tokens(n):
     return str(n)
 
 
-def context_used_tokens(transcript_path):
-    """Sum input+cache tokens of the most recent assistant usage entry.
+def context_used_tokens(*, context_window, transcript_path):
+    """Tokens in the last turn's context: Claude Code's own count, else the transcript's latest usage."""
+    return usage_total_tokens(context_window.get("current_usage")) or usage_total_tokens(
+        latest_transcript_usage(transcript_path)
+    )
 
-    Context usage reflects the last turn's total context, not a running
-    sum across turns, so only the latest usage snapshot is used.
-    """
-    if not transcript_path or not os.path.exists(transcript_path):
-        return None
-    last_usage = None
-    try:
-        with open(transcript_path) as f:
-            for line in f:
-                try:
-                    obj = json.loads(line)
-                except Exception:
-                    continue
-                if obj.get("type") != "assistant":
-                    continue
-                msg = obj.get("message", {})
-                usage = msg.get("usage")
-                if usage:
-                    last_usage = usage
-    except Exception:
-        return None
-    if not last_usage:
+
+def usage_total_tokens(usage):
+    if not usage:
         return None
     return (
-        last_usage.get("input_tokens", 0)
-        + last_usage.get("cache_read_input_tokens", 0)
-        + last_usage.get("cache_creation_input_tokens", 0)
-    )
+        usage.get("input_tokens", 0)
+        + usage.get("cache_read_input_tokens", 0)
+        + usage.get("cache_creation_input_tokens", 0)
+    ) or None
+
+
+def latest_transcript_usage(transcript_path):
+    """Usage of the newest assistant entry, read from the transcript's tail only (transcripts reach tens of MB)."""
+    if not transcript_path:
+        return None
+    try:
+        with open(transcript_path, "rb") as f:
+            f.seek(max(0, os.path.getsize(transcript_path) - TRANSCRIPT_TAIL_BYTES))
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)  # no-smell: stdlib-only script on system python3, run on every redraw
+        except ValueError:
+            continue
+        usage = entry.get("message", {}).get("usage") if entry.get("type") == "assistant" else None
+        if usage:
+            return usage
+    return None
 
 
 def git_branch(cwd):
     try:
         result = subprocess.run(
-            ["git", "-C", cwd, "status", "--porcelain=v2", "--branch"],
+            ["git", "-C", cwd, "--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=no"],
             capture_output=True, text=True, timeout=2,
         )
         if result.returncode != 0:
@@ -146,7 +153,9 @@ line2 = []
 context_window = payload.get("context_window") or {}
 used = context_window.get("used_percentage")
 if used is not None:
-    tokens = context_used_tokens(payload.get("transcript_path"))
+    tokens = context_used_tokens(
+        context_window=context_window, transcript_path=payload.get("transcript_path")
+    )
     window = context_window.get("context_window_size")
     # Models behind a gateway that converts formats (GPT, Gemini) report input tokens only at
     # the end of a streamed reply, so Claude Code's percentage stays 0; the transcript has
