@@ -1,0 +1,165 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["aiohttp>=3.9", "pydantic>=2.7", "typer>=0.12"]
+# ///
+"""Sit between Claude Code and the local Bifrost gateway so subscription fallbacks can answer.
+
+Claude Code's `advisor` tool leaves server-side blocks in the conversation (`server_tool_use`
+named `advisor`, and `advisor_tool_result` holding content only the subscription can decrypt).
+Every fallback provider rejects them with a 400, so once a session has used the advisor and the
+subscription hits its limit, Bifrost runs out of fallbacks and returns the subscription's 429.
+
+This proxy passes every request through unchanged. When Bifrost answers a Messages request that
+carries advisor blocks with an error (the subscription's 429, or the last fallback's 400 rejecting
+those blocks), it retries once without them (and without the advisor tool definition), so
+Bifrost's fallbacks receive a request they accept.
+
+    bifrost-fallback-sanitizer --port 4002 --upstream http://127.0.0.1:4001
+"""
+
+from typing import Annotated
+
+import aiohttp
+import typer
+from aiohttp import web
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+
+ADVISOR_TOOL_NAME = "advisor"
+ADVISOR_RESULT_BLOCK_TYPE = "advisor_tool_result"
+SERVER_TOOL_USE_BLOCK_TYPE = "server_tool_use"
+MESSAGES_PATH_SUFFIX = "/v1/messages"
+FIRST_ERROR_STATUS = 400
+HEALTH_PATH = "/__sanitizer/health"
+HOP_BY_HOP_HEADERS = frozenset(
+    {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
+     "transfer-encoding", "upgrade", "host", "content-length"}
+)
+UPSTREAM_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=10)
+MAX_REQUEST_BYTES = 256 * 1024 * 1024
+
+cli = typer.Typer(add_completion=False)
+
+
+@cli.command()
+def main(
+    port: Annotated[int, typer.Option(help="Port to listen on")] = 4002,
+    upstream: Annotated[str, typer.Option(help="Bifrost base URL")] = "http://127.0.0.1:4001",
+) -> None:
+    web.run_app(build_app(upstream=upstream), host="127.0.0.1", port=port, print=None)
+
+
+def build_app(*, upstream: str) -> web.Application:
+    app = web.Application(client_max_size=MAX_REQUEST_BYTES)
+    app["upstream"] = upstream.rstrip("/")
+    app.cleanup_ctx.append(upstream_session)
+    app.router.add_get(HEALTH_PATH, report_health)
+    app.router.add_route("*", "/{tail:.*}", relay_request)
+    return app
+
+
+async def upstream_session(app: web.Application):
+    async with aiohttp.ClientSession(timeout=UPSTREAM_TIMEOUT, auto_decompress=False) as session:
+        app["session"] = session
+        yield
+
+
+async def report_health(_: web.Request) -> web.Response:
+    return web.json_response({"status": "ok"})
+
+
+async def relay_request(request: web.Request) -> web.StreamResponse:
+    body = await request.read()
+    upstream_response = await send_upstream(request=request, body=body)
+    if not should_retry_without_advisor(request=request, status=upstream_response.status):
+        return await stream_back(request=request, upstream_response=upstream_response)
+    sanitized = body_without_advisor(body=body)
+    if sanitized is None:
+        return await stream_back(request=request, upstream_response=upstream_response)
+    upstream_response.release()
+    retried = await send_upstream(request=request, body=sanitized)
+    return await stream_back(request=request, upstream_response=retried)
+
+
+def should_retry_without_advisor(*, request: web.Request, status: int) -> bool:
+    return status >= FIRST_ERROR_STATUS and request.method == "POST" and request.path.endswith(MESSAGES_PATH_SUFFIX)
+
+
+async def send_upstream(*, request: web.Request, body: bytes) -> aiohttp.ClientResponse:
+    session: aiohttp.ClientSession = request.app["session"]
+    return await session.request(
+        request.method,
+        f"{request.app['upstream']}{request.path_qs}",
+        headers=forwardable_headers(headers=request.headers),
+        data=body,
+    )
+
+
+async def stream_back(*, request: web.Request, upstream_response: aiohttp.ClientResponse) -> web.StreamResponse:
+    response = web.StreamResponse(status=upstream_response.status, headers=forwardable_headers(headers=upstream_response.headers))
+    try:
+        await response.prepare(request)
+        async for chunk in upstream_response.content.iter_any():
+            await response.write(chunk)
+        await response.write_eof()
+    finally:
+        upstream_response.release()
+    return response
+
+
+def forwardable_headers(*, headers) -> dict[str, str]:
+    return {key: value for key, value in headers.items() if key.lower() not in HOP_BY_HOP_HEADERS}
+
+
+class ContentBlock(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    type: str
+    name: str | None = None
+
+
+class Message(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    role: str
+    content: str | list[ContentBlock]
+
+
+class Tool(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    name: str | None = None
+
+
+class MessagesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    messages: list[Message]
+    tools: list[Tool] | None = None
+
+
+def body_without_advisor(*, body: bytes) -> bytes | None:
+    """The request with advisor blocks and the advisor tool removed, or None when it has none."""
+    try:
+        parsed = MessagesRequest.model_validate_json(body)
+    except ValidationError:
+        return None
+    if not any(is_advisor_block(block=block) for message in parsed.messages for block in blocks_of(message=message)):
+        return None
+    messages = [message for message in map(message_without_advisor, parsed.messages) if message.content]
+    tools = {} if parsed.tools is None else {"tools": [tool for tool in parsed.tools if tool.name != ADVISOR_TOOL_NAME]}
+    sanitized = parsed.model_copy(update={"messages": messages, **tools})
+    return sanitized.model_dump_json(exclude_unset=True, by_alias=True).encode()
+
+
+def message_without_advisor(message: Message) -> Message:
+    return message.model_copy(update={"content": [block for block in blocks_of(message=message) if not is_advisor_block(block=block)]}) \
+        if isinstance(message.content, list) else message
+
+
+def blocks_of(*, message: Message) -> list[ContentBlock]:
+    return message.content if isinstance(message.content, list) else []
+
+
+def is_advisor_block(*, block: ContentBlock) -> bool:
+    return block.type == ADVISOR_RESULT_BLOCK_TYPE or (block.type == SERVER_TOOL_USE_BLOCK_TYPE and block.name == ADVISOR_TOOL_NAME)
+
+
+if __name__ == "__main__":
+    cli()
